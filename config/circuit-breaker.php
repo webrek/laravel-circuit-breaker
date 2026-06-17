@@ -1,0 +1,59 @@
+<?php
+
+return [
+
+    /*
+    |--------------------------------------------------------------------------
+    | State storage
+    |--------------------------------------------------------------------------
+    |
+    | Circuit state lives in a cache store so it is shared across every process
+    | and server. Use a centralised store (e.g. Redis) in production; the
+    | array/file drivers only protect a single process.
+    |
+    */
+
+    'cache' => [
+        'store' => env('CIRCUIT_BREAKER_CACHE'),
+        'prefix' => 'circuit-breaker',
+        'ttl' => 86400,
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Defaults
+    |--------------------------------------------------------------------------
+    |
+    | failure_threshold — consecutive failures that trip the circuit open.
+    | cooldown_seconds   — how long it stays open before a trial (half-open) call.
+    | success_threshold  — successful trial calls needed to close it again.
+    | ignore             — Throwable classes that do not count as failures
+    |                      (e.g. validation / 4xx responses), passed straight
+    |                      through without affecting the circuit.
+    |
+    */
+
+    'defaults' => [
+        'failure_threshold' => 5,
+        'cooldown_seconds' => 30,
+        'success_threshold' => 1,
+        'ignore' => [],
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Per-circuit overrides
+    |--------------------------------------------------------------------------
+    |
+    | Tune individual circuits by name. Anything omitted falls back to the
+    | defaults above.
+    |
+    |   'payments' => ['failure_threshold' => 3, 'cooldown_seconds' => 60],
+    |
+    */
+
+    'circuits' => [
+        //
+    ],
+
+];
