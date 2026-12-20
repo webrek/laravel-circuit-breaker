@@ -21,6 +21,8 @@ class CircuitBreakerServiceProvider extends ServiceProvider
                 $app['cache']->store($config['store'] ?? null),
                 $config['prefix'] ?? 'circuit-breaker',
                 (int) ($config['ttl'] ?? 86400),
+                (int) ($config['lock_seconds'] ?? 10),
+                (int) ($config['lock_wait_seconds'] ?? 3),
             );
         });
 

@@ -155,6 +155,40 @@ return [
 | Laravel | 12.x / 13.x |
 | Cache | A shared store (Redis) in production |
 
+## Concurrency and upgrading
+
+State updates now run under a per-circuit atomic cache lock. The application
+operation and event listeners run outside that short critical section. All
+workers for a circuit must use the same lock-capable cache and prefix. Redis is
+appropriate across servers; a file cache coordinates workers sharing its
+filesystem, while an array cache is process-local. A lock timeout propagates
+without calling the protected operation.
+
+Each admitted call carries a generation. Opening, closing or resetting the
+circuit invalidates results from older generations, so a delayed failure cannot
+close a newer open circuit and a delayed success cannot clear newer failures.
+Half-open recovery grants one active probe lease. The next probe is admitted
+after that lease is released or `probe_timeout_seconds` expires; results from a
+replaced probe are ignored. Set this timeout above your operation's timeout.
+Expiry permits recovery after a dead worker and cannot cancel an external call
+that is still running. `success_threshold` counts successful sequential probes.
+Ignored exceptions release a probe without counting it as a success or failure.
+
+**Deployment:** stop/restart all old workers together when upgrading. Existing
+cache state is readable, but old workers do not honor generations or state locks
+and must not share a circuit with the new implementation. Configure
+`cache.lock_seconds` (default 10) above the worst expected duration of the short
+cache read/write section and `cache.lock_wait_seconds` (default 3) for contention.
+Keep the state TTL longer than cooldown/probe periods and normal operation times.
+
+**Custom stores:** the existing `Store` interface remains available, but a store
+passed to `Circuit` must now also implement `Contracts\AtomicStore` and provide
+`synchronized(string $name, Closure $operation): mixed`. It must serialize the
+callback across every worker sharing the store. Legacy custom stores are rejected
+with a clear exception instead of silently running unsafe read/modify/write
+operations. The bundled `CacheStore` implements this contract using Laravel's
+`LockProvider`. Review this integration change before upgrading custom drivers.
+
 ## Testing
 
 ```bash

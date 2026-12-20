@@ -39,4 +39,16 @@ class StateTest extends TestCase
         $this->assertSame(0, $restored->successes);
         $this->assertNull($restored->openedAt);
     }
+
+    public function test_generation_and_probe_ownership_round_trip(): void
+    {
+        $state = new State(CircuitState::HalfOpen, successes: 1, generation: 'generation-2',
+            probeToken: 'probe-3', probeExpiresAt: 1750000100);
+        $restored = State::fromArray($state->toArray());
+
+        $this->assertSame('generation-2', $restored->generation);
+        $this->assertSame('probe-3', $restored->probeToken);
+        $this->assertSame(1750000100, $restored->probeExpiresAt);
+        $this->assertSame('', State::fromArray(['state' => 'open'])->generation);
+    }
 }

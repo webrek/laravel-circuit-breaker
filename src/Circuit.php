@@ -5,12 +5,16 @@ namespace Webrek\CircuitBreaker;
 use Closure;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Throwable;
+use Webrek\CircuitBreaker\Contracts\AtomicStore;
 use Webrek\CircuitBreaker\Contracts\Store;
 use Webrek\CircuitBreaker\Events\CircuitClosed;
 use Webrek\CircuitBreaker\Events\CircuitHalfOpened;
 use Webrek\CircuitBreaker\Events\CircuitOpened;
 use Webrek\CircuitBreaker\Exceptions\CircuitOpenException;
+use Webrek\CircuitBreaker\Support\Permit;
 use Webrek\CircuitBreaker\Support\State;
 
 class Circuit
@@ -20,6 +24,10 @@ class Circuit
     private readonly int $cooldownSeconds;
 
     private readonly int $successThreshold;
+
+    private readonly int $probeTimeoutSeconds;
+
+    private readonly AtomicStore $atomicStore;
 
     /** @var list<class-string<Throwable>> */
     private readonly array $ignore;
@@ -37,6 +45,17 @@ class Circuit
         $this->cooldownSeconds = (int) ($config['cooldown_seconds'] ?? 30);
         $this->successThreshold = (int) ($config['success_threshold'] ?? 1);
         $this->ignore = $config['ignore'] ?? [];
+        $this->probeTimeoutSeconds = (int) ($config['probe_timeout_seconds'] ?? 30);
+
+        if (! $store instanceof AtomicStore) {
+            throw new InvalidArgumentException('Circuit stores must implement AtomicStore to serialize state changes.');
+        }
+
+        if ($this->failureThreshold < 1 || $this->successThreshold < 1 || $this->cooldownSeconds < 0 || $this->probeTimeoutSeconds < 1) {
+            throw new InvalidArgumentException('Thresholds and probe timeout must be positive; cooldown must not be negative.');
+        }
+
+        $this->atomicStore = $store;
     }
 
     public function name(): string
@@ -57,7 +76,8 @@ class Circuit
         $state = $this->store->get($this->name);
 
         return match ($state->state) {
-            CircuitState::Closed, CircuitState::HalfOpen => true,
+            CircuitState::Closed => true,
+            CircuitState::HalfOpen => $this->probeAvailable($state),
             CircuitState::Open => $this->cooldownElapsed($state),
         };
     }
@@ -75,7 +95,9 @@ class Circuit
      */
     public function call(Closure $operation, ?Closure $fallback = null): mixed
     {
-        if (! $this->allowsRequest()) {
+        $permit = $this->acquirePermit();
+
+        if ($permit === null) {
             $exception = CircuitOpenException::for($this->name);
 
             if ($fallback !== null) {
@@ -89,10 +111,12 @@ class Circuit
             $result = $operation();
         } catch (Throwable $exception) {
             if ($this->shouldIgnore($exception)) {
+                $this->releaseProbe($permit);
+
                 throw $exception;
             }
 
-            $this->recordFailure();
+            $this->recordFailure($permit);
 
             if ($fallback !== null) {
                 return $fallback($exception);
@@ -101,83 +125,146 @@ class Circuit
             throw $exception;
         }
 
-        $this->recordSuccess();
+        $this->recordSuccess($permit);
 
         return $result;
     }
 
     public function reset(): void
     {
-        $this->store->reset($this->name);
+        $this->atomicStore->synchronized($this->name, fn () => $this->store->save(
+            $this->name, new State(generation: (string) Str::uuid()),
+        ));
     }
 
-    private function allowsRequest(): bool
+    private function acquirePermit(): ?Permit
     {
-        $state = $this->store->get($this->name);
+        [$permit, $event] = $this->atomicStore->synchronized($this->name, function (): array {
+            $state = $this->store->get($this->name);
+            $generation = $state->generation !== '' ? $state->generation : (string) Str::uuid();
 
-        if ($state->state !== CircuitState::Open) {
-            return true;
-        }
+            if ($state->state === CircuitState::Closed) {
+                if ($state->generation === '') {
+                    $this->store->save($this->name, new State(CircuitState::Closed, $state->failures, generation: $generation));
+                }
 
-        if (! $this->cooldownElapsed($state)) {
-            return false;
-        }
-
-        $this->store->save($this->name, new State(CircuitState::HalfOpen));
-        $this->events->dispatch(new CircuitHalfOpened($this->name));
-
-        return true;
-    }
-
-    private function recordFailure(): void
-    {
-        $state = $this->store->get($this->name);
-
-        if ($state->state === CircuitState::HalfOpen) {
-            $this->trip();
-
-            return;
-        }
-
-        $failures = $state->failures + 1;
-
-        if ($failures >= $this->failureThreshold) {
-            $this->trip();
-
-            return;
-        }
-
-        $this->store->save($this->name, new State(CircuitState::Closed, $failures));
-    }
-
-    private function recordSuccess(): void
-    {
-        $state = $this->store->get($this->name);
-
-        if ($state->state === CircuitState::HalfOpen) {
-            $successes = $state->successes + 1;
-
-            if ($successes >= $this->successThreshold) {
-                $this->store->save($this->name, new State(CircuitState::Closed));
-                $this->events->dispatch(new CircuitClosed($this->name));
-
-                return;
+                return [new Permit($generation), null];
             }
 
-            $this->store->save($this->name, new State(CircuitState::HalfOpen, 0, $successes, $state->openedAt));
+            if ($state->state === CircuitState::Open && ! $this->cooldownElapsed($state)) {
+                return [null, null];
+            }
 
-            return;
+            if ($state->state === CircuitState::HalfOpen && ! $this->probeAvailable($state)) {
+                return [null, null];
+            }
+
+            $probeToken = (string) Str::uuid();
+            $this->store->save($this->name, new State(
+                CircuitState::HalfOpen, 0, $state->successes, $state->openedAt,
+                $generation, $probeToken, Carbon::now()->getTimestamp() + $this->probeTimeoutSeconds,
+            ));
+
+            return [new Permit($generation, $probeToken),
+                $state->state === CircuitState::Open ? new CircuitHalfOpened($this->name) : null];
+        });
+
+        if ($event !== null) {
+            $this->events->dispatch($event);
         }
 
-        if ($state->failures !== 0) {
-            $this->store->save($this->name, new State(CircuitState::Closed));
+        return $permit;
+    }
+
+    private function recordFailure(Permit $permit): void
+    {
+        $event = $this->atomicStore->synchronized($this->name, function () use ($permit): ?CircuitOpened {
+            $state = $this->store->get($this->name);
+
+            if (! $this->owns($state, $permit)) {
+                return null;
+            }
+
+            if ($state->state === CircuitState::HalfOpen || $state->failures + 1 >= $this->failureThreshold) {
+                $this->store->save($this->name, new State(
+                    CircuitState::Open, openedAt: Carbon::now()->getTimestamp(), generation: (string) Str::uuid(),
+                ));
+
+                return new CircuitOpened($this->name);
+            }
+
+            $this->store->save($this->name, new State(CircuitState::Closed, $state->failures + 1, generation: $state->generation));
+
+            return null;
+        });
+
+        if ($event !== null) {
+            $this->events->dispatch($event);
         }
     }
 
-    private function trip(): void
+    private function recordSuccess(Permit $permit): void
     {
-        $this->store->save($this->name, new State(CircuitState::Open, 0, 0, Carbon::now()->getTimestamp()));
-        $this->events->dispatch(new CircuitOpened($this->name));
+        $event = $this->atomicStore->synchronized($this->name, function () use ($permit): ?CircuitClosed {
+            $state = $this->store->get($this->name);
+
+            if (! $this->owns($state, $permit)) {
+                return null;
+            }
+
+            if ($state->state === CircuitState::HalfOpen) {
+                $successes = $state->successes + 1;
+
+                if ($successes >= $this->successThreshold) {
+                    $this->store->save($this->name, new State(generation: (string) Str::uuid()));
+
+                    return new CircuitClosed($this->name);
+                }
+
+                $this->store->save($this->name, new State(
+                    CircuitState::HalfOpen, 0, $successes, $state->openedAt, $state->generation,
+                ));
+            } elseif ($state->failures !== 0) {
+                $this->store->save($this->name, new State(generation: $state->generation));
+            }
+
+            return null;
+        });
+
+        if ($event !== null) {
+            $this->events->dispatch($event);
+        }
+    }
+
+    private function releaseProbe(Permit $permit): void
+    {
+        if ($permit->probeToken === null) {
+            return;
+        }
+
+        $this->atomicStore->synchronized($this->name, function () use ($permit): void {
+            $state = $this->store->get($this->name);
+
+            if ($this->owns($state, $permit)) {
+                $this->store->save($this->name, new State(
+                    CircuitState::HalfOpen, 0, $state->successes, $state->openedAt, $state->generation,
+                ));
+            }
+        });
+    }
+
+    private function owns(State $state, Permit $permit): bool
+    {
+        return $state->generation === $permit->generation
+            && (($state->state === CircuitState::Closed && $permit->probeToken === null)
+                || ($state->state === CircuitState::HalfOpen && $permit->probeToken !== null
+                    && $state->probeToken === $permit->probeToken));
+    }
+
+    private function probeAvailable(State $state): bool
+    {
+        return $state->probeToken === null || $state->probeExpiresAt === null
+            || $state->probeExpiresAt <= Carbon::now()->getTimestamp();
     }
 
     private function cooldownElapsed(State $state): bool
