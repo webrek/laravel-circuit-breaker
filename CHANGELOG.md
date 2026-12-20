@@ -6,6 +6,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Serialize circuit state changes with real cache locks and carry generations
+  through admitted calls so late outcomes cannot overwrite newer state.
+- Reserve one half-open probe lease, fence expired probes, and release ignored
+  trials without changing success/failure counts.
+- Require custom stores to implement `AtomicStore`; unsupported cache drivers
+  and lock timeouts fail before invoking the protected operation.
+- Add regression tests for late results, reset, half-open recovery and actual
+  multiprocess file-cache contention. See deployment/custom-store upgrade notes.
+
 ## [1.0.0] - 2026-06-16
 
 ### Added
